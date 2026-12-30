@@ -8,8 +8,6 @@ Fork 自 [GeeeekExplorer/nano-vllm](https://github.com/GeeeekExplorer/nano-vllm)
 在原版「~1200 行可读实现」的基础上补齐了采样器、统一调度与双族 CUDA Graph、
 投机解码（n-gram + 草稿模型）三块核心推理能力，外加一条**跨机专家并行（EP + IBGDA）**线。
 
-全部可配置参数见 [var.md](var.md)。
-
 ---
 
 ## 加了什么
