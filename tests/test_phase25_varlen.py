@@ -90,7 +90,7 @@ def suite_inprocess(mode="normal"):
         gv = self.graph_varlen_vars
         q_max = 1 + self.config.num_speculative_tokens
         bs = next(x for x in self.graph_bs if x >= num_seqs)
-        total, nslot = bs * q_max, bs + 1
+        total, nslot = bs * q_max, 2 * bs
         nt = input_ids.size(0)
 
         # p:eager,但喂**和图完全一样的 padded 形状**(直接复用图刚填好的缓冲)

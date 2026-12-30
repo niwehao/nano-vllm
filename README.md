@@ -5,20 +5,16 @@
 # Nano-vLLM（扩展版）
 
 Fork 自 [GeeeekExplorer/nano-vllm](https://github.com/GeeeekExplorer/nano-vllm)，
-在原版「~1200 行可读实现」的基础上补了三块 vLLM 的核心能力，外加一条**跨机专家并行**线。
+在原版「~1200 行可读实现」的基础上补齐了采样器、统一调度与双族 CUDA Graph、
+投机解码（n-gram + 草稿模型）三块核心推理能力，外加一条**跨机专家并行（EP + IBGDA）**线。
 
-所有改动都有配套的**计划文档**（动手前写的）与**实现报告**（做完后写的，含全部实测数据与踩过的坑）：
-
-| | 计划 | 报告 |
-|---|---|---|
-| 采样器 / 统一调度 / 投机解码 | [Plan-1-2-3/](Plan-1-2-3/) | [05-implementation-report.md](Plan-1-2-3/05-implementation-report.md) |
-| MoE + 跨机 EP + IBGDA | [Plan-4/](Plan-4/) | [08-implementation-report.md](Plan-4/08-implementation-report.md) |
+全部可配置参数见 [var.md](var.md)。
 
 ---
 
 ## 加了什么
 
-### 一、采样器重写（Plan-1）
+### 一、采样器重写
 
 原版 `sampler.py` 只有 Gumbel-max，`SamplingParams` 只有 `temperature/max_tokens/ignore_eos`。
 
@@ -31,32 +27,48 @@ Fork 自 [GeeeekExplorer/nano-vllm](https://github.com/GeeeekExplorer/nano-vllm)
 SamplingParams(temperature=0.8, top_k=50, top_p=0.9, logprobs=10)
 ```
 
-### 二、统一调度器：prefill/decode 混批（Plan-2 / 2.5）
+### 二、统一调度器与 CUDA Graph
 
 原版一步要么全 prefill、要么全 decode，长 prompt 进来会**阻塞所有 decode**。
 
-* `schedule()` 改成**先给每条 decode 留 1 token 预算，再用余量塞 prefill**
+* `schedule()` 改成**先给每条 decode 留预算，再用余量塞 prefill**，支持 prefill/decode 混批与 chunked prefill
 * `prepare_prefill` → `prepare_batch`：变长统一路径，decode 只是 `q_len=1` 的特例
-* `logits_indices`：lm_head 只算需要采样的行，中间 chunk 不算
-* **CUDA graph 共存**：`is_pure_decode()` 决定走哪个 kernel、`use_cudagraph()` 决定是否
-  replay，36 张分桶图在纯 decode 步继续生效
+* `logits_indices`：lm_head 只算需要采样的行，chunked prefill 中间块不算
+* **双族 CUDA Graph**：
+  * 纯 decode 批走 `flash_attn_with_kvcache` decode 图（分桶覆盖 1..`max_num_seqs`）
+  * 投机批（无 prefill、批内 q 长度 `1..1+k` 参差）走新录的 varlen CUDA graph（`varlen_cudagraph=True`，默认开启），`cu_seqlens_q` / `cu_seqlens_k` 在 replay 前动态刷新，余量由 padding 槽吸收
+  * 选核与走图正交分离：`is_pure_decode()` / `is_spec_decode()` 与 `use_cudagraph()` / `use_varlen_cudagraph()` 严格分开判断，避免 eager 下纯 decode 被赶去慢核
 
 效果：在"3 条 4000-token prompt 撞上稳态 decode"的场景下，原调度器有 19 个连续的
 prefill-only 步（decode 完全饿死），新调度器把它们变成混批。
 
-### 三、投机解码（Plan-3）
+### 三、投机解码（n-gram 与草稿模型）
 
-n-gram prompt-lookup，不需要第二个模型。
+支持两种草稿来源，共用同一套逐位置 rejection sampling（Leviathan）与 KV 回滚逻辑：
 
-* 逐位置 rejection sampling（Leviathan）；greedy 下退化为"接受当且仅当草稿 == argmax"
-* KV 回滚：`block_manager.truncate()` 按**实际接受数**回收块
-* prefix cache 不被污染：`hash_blocks` 的范围必须按 `1 + num_accepted` 算，不是 `1 + k`
+* **`speculative_method="ngram"`**：prompt-lookup，在最近窗口内回溯匹配后缀提议草稿，无需第二个模型
+* **`speculative_method="model"`**：真实草稿模型（如 Qwen3-8B × Qwen3-0.6B）
+  * **双 cache 共用页表**：目标与草稿共享同一套 `seq.block_table`、各绑一套 KV cache，按两者每块字节数之和统一算块数
+  * **草稿双族 CUDA Graph**（`draft_cudagraph=True`，默认开启）：草稿一轮跑 `k` 次前向，第 1 步（`q ∈ {1, 2}`）走 `q_max=2` 的 varlen 图，第 `2..k` 步（`q=1`）走 decode 图
+  * **两种草稿采样模式**：`draft_sample_method="greedy"`（默认，`q = δ` 简化式，省去 `[B, k, V]` 分布张量）与 `"random"`（通用接受式 `min(1, p/q)`，退化残差安全回退到 `p`）；`temperature=0` 下退化为"接受当且仅当草稿 == argmax"
+  * **KV 截断与 prefix cache 防污染**：`block_manager.truncate()` 按实际接受数回收块，`hash_blocks` 按 `1 + num_accepted` 而非 `1 + k` 记账；草稿侧通过 `sync_draft_prefill` / `sync_draft_decode` 保持两套 KV cache 逐位置对齐
+  * **约束**：`speculative_method="model"` 目前仅支持单卡（`tensor_parallel_size=1` 且 `ep_size=1`），要求目标与草稿同词表、同分词器、同 dtype
 
 ```python
+# n-gram prompt-lookup（无需第二个模型）
 LLM(model, num_speculative_tokens=2, speculative_method="ngram")
+
+# 草稿模型（如 Qwen3-8B × Qwen3-0.6B）
+LLM(
+    "~/huggingface/Qwen3-8B",
+    num_speculative_tokens=2,
+    speculative_method="model",
+    speculative_model="~/huggingface/Qwen3-0.6B",
+    draft_sample_method="greedy",  # 或 "random"
+)
 ```
 
-### 四、MoE 模型层（Plan-4 / M3）
+### 四、MoE 模型层
 
 * `models/qwen3_moe.py`：`Qwen3MoeSparseMoeBlock` + `FusedExpertsEP`
 * loader 支持 `experts.{N}.{gate,up,down}_proj` 并做 **EP 过滤**（不属于本 rank 的专家
@@ -65,7 +77,7 @@ LLM(model, num_speculative_tokens=2, speculative_method="ngram")
 
 与 HF `Qwen3MoeForCausalLM` 单步对拍：**argmax 6/6 一致，偏差 2.0 ulp**。
 
-### 五、多机运行时（Plan-4 / M1）
+### 五、多机运行时
 
 原版 `dist.init_process_group("nccl", "tcp://localhost:2333")` 写死了单机。
 
@@ -76,7 +88,7 @@ LLM(model, num_speculative_tokens=2, speculative_method="ngram")
 
 硬验收：dense Qwen3-0.6B 在 `ep_size=2` 下，rank0 输出与单机**逐 token 全等**。
 
-### 六、nano-deepEP：跨机专家并行（Plan-4 / M2、M4、M5）
+### 六、nano-deepEP：跨机专家并行
 
 `nanodeepep/` 是 [DeepEP](https://github.com/deepseek-ai/DeepEP) legacy(V1) low-latency
 路径的移植，**一套 API、两个可切换后端**：
@@ -107,6 +119,36 @@ LLM("~/huggingface/tiny-qwen3-moe",
 ---
 
 ## 核心性能数字
+
+### Varlen CUDA Graph（单卡 L40S，Qwen3-0.6B，8 并发，448 output tokens，n-gram k=2，greedy）
+
+见 `tests/bench_varlen_graph.py`：
+
+| 负载 | 配置 | 吞吐 (tok/s) | TBT p50 (ms) | 相对基线 | 备注 |
+|---|---|---:|---:|---:|---|
+| generic | 关投机 + decode 图 | 2263.3 | 3.51 | 1.00× | 基线 |
+| generic | 投机走 eager（关 varlen 图） | 710.2 | 18.99 | 0.31× | 负收益，慢 3.2× |
+| generic | **投机 + varlen 图** | **3883.4** | **3.91** | **1.72×** | 走图 99.6% |
+| repeat | 关投机 + decode 图 | 2006.4 | — | 1.00× | 基线 |
+| repeat | 投机走 eager（关 varlen 图） | 607.0 | — | 0.30× | 负收益 |
+| repeat | **投机 + varlen 图** | **2757.6** | — | **1.37×** | 净加速 |
+
+### 草稿模型投机解码（单卡 L40S，Qwen3-8B × Qwen3-0.6B，8 并发，256 output tokens）
+
+见 `tests/bench_draft_model.py`：
+
+| 负载 | 配置 | 吞吐 (tok/s) | 相对基线 | 接受率 | 备注 |
+|---|---|---:|---:|---:|---|
+| generic | 关投机 + decode 图 | 327.5 | 1.000× | — | TBT p50 23.89 ms |
+| generic | n-gram k=2 + varlen 图 | 335.0 | 1.023× | 18.7% | — |
+| generic | **小模型 k=2 + 全图** | **473.0** | **1.444×** | **57.2%** | 每步 15.40 tok；目标走图 99.2% / 草稿走图 99.6% |
+| generic | 小模型 k=4 + 全图 | 458.0 | 1.399× | — | — |
+| generic | 小模型 k=2（草稿不图化） | 255.1 | 0.779× | — | 证实草稿图化是正收益前提 |
+| repeat | 关投机 + decode 图 | 311.5 | 1.000× | — | — |
+| repeat | n-gram k=2 + varlen 图 | 322.2 | 1.034× | — | — |
+| repeat | **小模型 k=2 + 全图** | **438.3** | **1.407×** | **59.5%** | — |
+
+### 跨机 EP / IBGDA
 
 **每层 dispatch 延迟（双机 2×L40S + ConnectX-6 Dx 100GbE RoCE）**
 
@@ -139,8 +181,16 @@ NCCL 的开销**与数据量无关**（T ×60，耗时只涨 30%）——那是�
 "top1−top2 差距分布"里的分位数——逻辑 bug 会在随机位置发作，不可能只挑最并列的几个百分点。
 
 ```bash
-# 单机 42 项（采样器 / 统一调度 / 投机解码）
+# 单机基础套件（采样器 / 统一调度 / 投机解码）
 .venv/bin/python tests/run_all.py
+
+# Varlen CUDA graph 正确性（25 项）与基准
+.venv/bin/python tests/test_phase25_varlen.py
+.venv/bin/python tests/bench_varlen_graph.py
+
+# 草稿模型投机解码正确性（26 项）与基准
+.venv/bin/python tests/test_phase3b_draft_model.py
+.venv/bin/python tests/bench_draft_model.py
 
 # MoE 层 vs HF transformers
 .venv/bin/python tests/test_m3_moe_local.py
